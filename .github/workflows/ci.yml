@@ -44,23 +44,8 @@ jobs:
 
   postgres:
     name: PostgreSQL 16 Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
-
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: ci_test
-          POSTGRES_PASSWORD: ci_test_password
-          POSTGRES_DB: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -h 127.0.0.1 -U ci_test -d postgres"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
 
     steps:
       - name: Checkout repository
@@ -71,6 +56,24 @@ jobs:
         with:
           node-version-file: '.nvmrc'
           cache: 'npm'
+
+      - name: Start PostgreSQL 16 and create test role
+        run: |
+          sudo systemctl start postgresql.service
+          for i in $(seq 1 30); do
+            if pg_isready -h 127.0.0.1 -p 5432 -U postgres >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          pg_isready -h 127.0.0.1 -p 5432 -U postgres
+
+          PG_VERSION_NUM=$(sudo -u postgres psql -tAc "SHOW server_version_num;")
+          echo "PostgreSQL server_version_num=${PG_VERSION_NUM}"
+          test "$((PG_VERSION_NUM / 10000))" -eq 16
+
+          sudo -u postgres psql -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE ci_test WITH LOGIN NOSUPERUSER NOCREATEROLE CREATEDB PASSWORD 'ci_test_password';"
 
       - name: Install dependencies
         run: npm ci
