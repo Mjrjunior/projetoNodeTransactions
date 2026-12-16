@@ -1,1 +1,3 @@
 build
+db/migrations/20230909004249_create-transactions.ts
+db/migrations/20230909182317_add-session-id-to-transactions.ts

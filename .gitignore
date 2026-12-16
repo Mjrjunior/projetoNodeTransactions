@@ -1,7 +1,6 @@
-.env 
+.env
 node_modules
 .env.test
 db/app.db
 db/test.db
-test
 build

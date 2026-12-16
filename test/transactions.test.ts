@@ -35,6 +35,12 @@ import {
 } from '../db/migrations/20261216180000_replace-amount-with-amount-cents'
 import { down as migrateDownSessions } from '../db/migrations/20261216190000_create-sessions-and-backfill-legacy-sessions'
 
+if (process.env.TEST_DB_ISOLATED !== 'true') {
+  throw new Error(
+    'Refusing to run destructive test suite outside an isolated disposable database. Run via "npm test" (or with TEST_DATABASE_URL for PostgreSQL).',
+  )
+}
+
 const isSqlite = String(knex.client.config.client ?? '').includes('sqlite')
 const ISO_UTC_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 const NOT_FOUND_ERROR_BODY = { error: 'Transaction not found' }
@@ -50,6 +56,10 @@ function runKnex(...args: string[]): string {
   return execFileSync('npm', ['run', 'knex', '--', ...args], {
     encoding: 'utf8',
     stdio: 'pipe',
+    env: {
+      ...process.env,
+      SKIP_DOTENV: 'true',
+    },
   })
 }
 

@@ -1,10 +1,12 @@
 import { config } from 'dotenv'
 import { z } from 'zod'
 
-if (process.env.NODE_ENV === 'test') {
-  config({ path: '.env.test', override: true })
-} else {
-  config()
+if (process.env.SKIP_DOTENV !== 'true') {
+  if (process.env.NODE_ENV === 'test') {
+    config({ path: '.env.test' })
+  } else {
+    config()
+  }
 }
 
 const envSchema = z.object({
