@@ -8,6 +8,7 @@ import {
   expect,
   it,
   test,
+  vi,
 } from 'vitest'
 import request from 'supertest'
 import { app } from '../src/app'
@@ -20,11 +21,27 @@ import {
   centsToAmount,
 } from '../src/utils/money'
 import {
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
+  SESSION_TTL_SECONDS,
+  createSessionCredentials,
+  hashSessionToken,
+  parseTimestampMs,
+} from '../src/utils/session'
+import {
   down as migrateDownAmountCents,
   up as migrateUpAmountCents,
 } from '../db/migrations/20261216180000_replace-amount-with-amount-cents'
+import { down as migrateDownSessions } from '../db/migrations/20261216190000_create-sessions-and-backfill-legacy-sessions'
 
 const isSqlite = String(knex.client.config.client ?? '').startsWith('sqlite')
+
+const MIGRATIONS = {
+  createTransactions: '20230909004249_create-transactions.ts',
+  addSessionId: '20230909182317_add-session-id-to-transactions.ts',
+  amountCents: '20261216180000_replace-amount-with-amount-cents.ts',
+  sessions: '20261216190000_create-sessions-and-backfill-legacy-sessions.ts',
+} as const
 
 function runKnex(...args: string[]): string {
   return execFileSync('npm', ['run', 'knex', '--', ...args], {
@@ -57,23 +74,29 @@ function expectKnexFailure(args: string[], expectedPattern: RegExp) {
   expect(combinedOutput).toMatch(expectedPattern)
 }
 
-async function resetDatabaseToLatest() {
+async function clearTablesIfPresent() {
   if (await knex.schema.hasTable('transactions')) {
     await knex('transactions').delete()
   }
 
-  runKnex('migrate:rollback', '--all')
-  runKnex('migrate:latest')
+  if (await knex.schema.hasTable('sessions')) {
+    await knex('sessions').delete()
+  }
 }
 
-async function resetDatabaseToLegacySchema() {
-  if (await knex.schema.hasTable('transactions')) {
-    await knex('transactions').delete()
-  }
-
+async function resetDatabaseToMigrations(migrationNames: readonly string[]) {
+  await clearTablesIfPresent()
   runKnex('migrate:rollback', '--all')
-  runKnex('migrate:up')
-  runKnex('migrate:up')
+
+  for (const name of migrationNames) {
+    runKnex('migrate:up', name)
+  }
+}
+
+async function resetDatabaseToLatest() {
+  await clearTablesIfPresent()
+  runKnex('migrate:rollback', '--all')
+  runKnex('migrate:latest')
 }
 
 async function hasSessionIdIndex(): Promise<boolean> {
@@ -94,6 +117,82 @@ function normalizeTimestamp(value: string | Date): string {
   return value instanceof Date ? value.toISOString() : String(value)
 }
 
+function extractSessionToken(
+  setCookieHeader: string[] | undefined,
+): string | undefined {
+  const cookieLine = setCookieHeader?.find((cookie) =>
+    cookie.startsWith(`${SESSION_COOKIE_NAME}=`),
+  )
+  if (!cookieLine) {
+    return undefined
+  }
+
+  const [pair] = cookieLine.split(';')
+  return pair.slice(`${SESSION_COOKIE_NAME}=`.length)
+}
+
+async function createSessionFixture(overrides?: { expiresAt?: string }) {
+  const credentials = createSessionCredentials()
+  const expiresAt = overrides?.expiresAt ?? credentials.expiresAt
+
+  await knex('sessions').insert({
+    id: credentials.id,
+    token_hash: credentials.tokenHash,
+    expires_at: expiresAt,
+  })
+
+  return {
+    id: credentials.id,
+    token: credentials.token,
+    tokenHash: credentials.tokenHash,
+    expiresAt,
+    cookieHeader: `${SESSION_COOKIE_NAME}=${credentials.token}`,
+  }
+}
+
+async function createTransactionViaApi(
+  payload: { title: string; amount: number; type: 'credit' | 'debit' },
+  cookies?: string | string[],
+) {
+  const req = request(app.server).post('/transactions')
+
+  if (cookies) {
+    req.set('Cookie', Array.isArray(cookies) ? cookies : [cookies])
+  }
+
+  return req.send(payload)
+}
+
+function expectNoInternalFields(obj: Record<string, unknown>) {
+  expect(obj).not.toHaveProperty('amount_cents')
+  expect(obj).not.toHaveProperty('session_id')
+  expect(obj).not.toHaveProperty('token')
+  expect(obj).not.toHaveProperty('token_hash')
+}
+
+function expectClearingSessionCookie(
+  setCookieHeader: string[] | undefined,
+  options: { expectSecure: boolean },
+) {
+  expect(setCookieHeader).toBeDefined()
+  const cookieLine = setCookieHeader!.find((line) =>
+    line.startsWith(`${SESSION_COOKIE_NAME}=`),
+  )
+  expect(cookieLine).toBeDefined()
+  expect(cookieLine).toContain(`${SESSION_COOKIE_NAME}=;`)
+  expect(cookieLine).toContain('Max-Age=0')
+  expect(cookieLine).toContain('Path=/')
+  expect(cookieLine).toContain('Expires=Thu, 01 Jan 1970 00:00:00 GMT')
+  expect(cookieLine).toContain('HttpOnly')
+  expect(cookieLine).toContain('SameSite=Lax')
+
+  if (options.expectSecure) {
+    expect(cookieLine).toContain('Secure')
+  } else {
+    expect(cookieLine).not.toContain('Secure')
+  }
+}
+
 beforeAll(async () => {
   await app.ready()
 })
@@ -109,28 +208,25 @@ describe('Transactions routes', () => {
   })
 
   beforeEach(async () => {
-    await knex('transactions').delete()
+    await clearTablesIfPresent()
   })
 
   test('user can create a new transaction', async () => {
-    await request(app.server)
-      .post('/transactions')
-      .send({
-        title: 'New Transaction',
-        amount: 5000,
-        type: 'credit',
-      })
-      .expect(201)
+    await createTransactionViaApi({
+      title: 'New Transaction',
+      amount: 5000,
+      type: 'credit',
+    }).then((response) => {
+      expect(response.status).toBe(201)
+    })
   })
 
   test('list all transactions', async () => {
-    const createTransactionResponse = await request(app.server)
-      .post('/transactions')
-      .send({
-        title: 'New Transaction',
-        amount: 5000,
-        type: 'credit',
-      })
+    const createTransactionResponse = await createTransactionViaApi({
+      title: 'New Transaction',
+      amount: 5000,
+      type: 'credit',
+    })
     const cookies = createTransactionResponse.get('Set-Cookie')
 
     const listTransactionsResponse = await request(app.server)
@@ -147,19 +243,15 @@ describe('Transactions routes', () => {
     expect(typeof listTransactionsResponse.body.transactions[0].amount).toBe(
       'number',
     )
-    expect(listTransactionsResponse.body.transactions[0]).not.toHaveProperty(
-      'amount_cents',
-    )
+    expectNoInternalFields(listTransactionsResponse.body.transactions[0])
   })
 
   it('shoud be able to get a specifc transaction', async () => {
-    const createTransactionResponse = await request(app.server)
-      .post('/transactions')
-      .send({
-        title: 'New Transaction',
-        amount: 5000,
-        type: 'credit',
-      })
+    const createTransactionResponse = await createTransactionViaApi({
+      title: 'New Transaction',
+      amount: 5000,
+      type: 'credit',
+    })
     const cookies = createTransactionResponse.get('Set-Cookie')
 
     const listTransactionsResponse = await request(app.server)
@@ -183,29 +275,25 @@ describe('Transactions routes', () => {
     expect(typeof getTransactionsResponse.body.transaction.amount).toBe(
       'number',
     )
-    expect(getTransactionsResponse.body.transaction).not.toHaveProperty(
-      'amount_cents',
-    )
+    expectNoInternalFields(getTransactionsResponse.body.transaction)
   })
 
   it('shoud be able to get the summary', async () => {
-    const createTransactionResponse = await request(app.server)
-      .post('/transactions')
-      .send({
-        title: 'New Transaction credit',
-        amount: 5000,
-        type: 'credit',
-      })
+    const createTransactionResponse = await createTransactionViaApi({
+      title: 'New Transaction credit',
+      amount: 5000,
+      type: 'credit',
+    })
     const cookies = createTransactionResponse.get('Set-Cookie')
 
-    await request(app.server)
-      .post('/transactions')
-      .set('Cookie', cookies)
-      .send({
+    await createTransactionViaApi(
+      {
         title: 'New Transaction debit',
         amount: 2000,
         type: 'debit',
-      })
+      },
+      cookies,
+    )
 
     const summaryResponse = await request(app.server)
       .get('/transactions/summary')
@@ -216,16 +304,15 @@ describe('Transactions routes', () => {
       amount: 3000,
     })
     expect(typeof summaryResponse.body.summary.amount).toBe('number')
+    expectNoInternalFields(summaryResponse.body.summary)
   })
 
   it('should be able to delete a transaction', async () => {
-    const createTransactionResponse = await request(app.server)
-      .post('/transactions')
-      .send({
-        title: 'New Transaction credit',
-        amount: 5000,
-        type: 'credit',
-      })
+    const createTransactionResponse = await createTransactionViaApi({
+      title: 'New Transaction credit',
+      amount: 5000,
+      type: 'credit',
+    })
     const cookies = createTransactionResponse.get('Set-Cookie')
 
     const listTransactionsResponse = await request(app.server)
@@ -238,6 +325,7 @@ describe('Transactions routes', () => {
     await request(app.server)
       .delete(`/transactions/${idTransaction}`)
       .set('Cookie', cookies)
+      .expect(200)
 
     const listTransactionsResponse1 = await request(app.server)
       .get('/transactions')
@@ -248,26 +336,23 @@ describe('Transactions routes', () => {
   })
 
   it('sums 0.10 + 0.20 as exact 0.3 using integer cents without floating-point drift', async () => {
-    const firstResponse = await request(app.server)
-      .post('/transactions')
-      .send({
-        title: 'Ten cents',
-        amount: 0.1,
-        type: 'credit',
-      })
-      .expect(201)
+    const firstResponse = await createTransactionViaApi({
+      title: 'Ten cents',
+      amount: 0.1,
+      type: 'credit',
+    })
+    expect(firstResponse.status).toBe(201)
 
     const cookies = firstResponse.get('Set-Cookie')
 
-    await request(app.server)
-      .post('/transactions')
-      .set('Cookie', cookies)
-      .send({
+    await createTransactionViaApi(
+      {
         title: 'Twenty cents',
         amount: 0.2,
         type: 'credit',
-      })
-      .expect(201)
+      },
+      cookies,
+    ).then((res) => expect(res.status).toBe(201))
 
     const storedRows = await knex('transactions')
       .select('amount_cents')
@@ -307,15 +392,14 @@ describe('Transactions routes', () => {
       .send('{"title":"Scientific cent","amount":1e-2,"type":"credit"}')
       .expect(201)
 
-    await request(app.server)
-      .post('/transactions')
-      .set('Cookie', cookies)
-      .send({
+    await createTransactionViaApi(
+      {
         title: 'Debit 2.60',
         amount: 2.6,
         type: 'debit',
-      })
-      .expect(201)
+      },
+      cookies,
+    ).then((res) => expect(res.status).toBe(201))
 
     const listResponse = await request(app.server)
       .get('/transactions')
@@ -336,7 +420,7 @@ describe('Transactions routes', () => {
 
     for (const tx of listResponse.body.transactions) {
       expect(typeof tx.amount).toBe('number')
-      expect(tx).not.toHaveProperty('amount_cents')
+      expectNoInternalFields(tx)
     }
 
     const debitTx = listResponse.body.transactions.find(
@@ -349,7 +433,7 @@ describe('Transactions routes', () => {
       .expect(200)
 
     expect(detailResponse.body.transaction.amount).toBe(-2.6)
-    expect(detailResponse.body.transaction).not.toHaveProperty('amount_cents')
+    expectNoInternalFields(detailResponse.body.transaction)
 
     const summaryResponse = await request(app.server)
       .get('/transactions/summary')
@@ -364,12 +448,12 @@ describe('Transactions routes', () => {
     })
   })
 
-  it('returns zero as a number when summary has no transactions', async () => {
-    const emptySessionCookie = `sessionId=${randomUUID()}`
+  it('returns zero as a number for an empty valid session', async () => {
+    const emptySession = await createSessionFixture()
 
     const emptySummaryResponse = await request(app.server)
       .get('/transactions/summary')
-      .set('Cookie', emptySessionCookie)
+      .set('Cookie', emptySession.cookieHeader)
       .expect(200)
 
     expect(emptySummaryResponse.body).toEqual({
@@ -411,9 +495,10 @@ describe('Transactions routes', () => {
         .expect(400)
 
       expect(response.body).toHaveProperty('error')
+      expect(response.get('Set-Cookie')).toBeUndefined()
 
-      const rows = await knex('transactions').select('id')
-      expect(rows).toHaveLength(0)
+      expect(await knex('transactions').select('id')).toHaveLength(0)
+      expect(await knex('sessions').select('id')).toHaveLength(0)
     },
   )
 
@@ -442,36 +527,31 @@ describe('Transactions routes', () => {
       .send(oversizedPayload)
       .expect(413)
 
-    const rows = await knex('transactions').select('id')
-    expect(rows).toHaveLength(0)
+    expect(await knex('transactions').select('id')).toHaveLength(0)
+    expect(await knex('sessions').select('id')).toHaveLength(0)
   })
 
   it('supports minimum positive amount and maximum documented amount exactly', async () => {
-    const minRes = await request(app.server)
-      .post('/transactions')
-      .send({
-        title: 'Minimum',
-        amount: MIN_POSITIVE_AMOUNT,
-        type: 'credit',
-      })
-      .expect(201)
+    const minRes = await createTransactionViaApi({
+      title: 'Minimum',
+      amount: MIN_POSITIVE_AMOUNT,
+      type: 'credit',
+    })
+    expect(minRes.status).toBe(201)
 
-    const minCookies = minRes.get('Set-Cookie')
     const minSummary = await request(app.server)
       .get('/transactions/summary')
-      .set('Cookie', minCookies)
+      .set('Cookie', minRes.get('Set-Cookie'))
       .expect(200)
 
     expect(minSummary.body.summary.amount).toBe(0.01)
 
-    const maxRes = await request(app.server)
-      .post('/transactions')
-      .send({
-        title: 'Maximum credit',
-        amount: MAX_AMOUNT,
-        type: 'credit',
-      })
-      .expect(201)
+    const maxRes = await createTransactionViaApi({
+      title: 'Maximum credit',
+      amount: MAX_AMOUNT,
+      type: 'credit',
+    })
+    expect(maxRes.status).toBe(201)
 
     const maxCookies = maxRes.get('Set-Cookie')
 
@@ -498,26 +578,23 @@ describe('Transactions routes', () => {
   })
 
   it('rejects summary and stored-row overflows explicitly with 422 and treats corrupted DB values as server errors', async () => {
-    const first = await request(app.server)
-      .post('/transactions')
-      .send({
-        title: 'Max 1',
-        amount: MAX_AMOUNT,
-        type: 'credit',
-      })
-      .expect(201)
+    const first = await createTransactionViaApi({
+      title: 'Max 1',
+      amount: MAX_AMOUNT,
+      type: 'credit',
+    })
+    expect(first.status).toBe(201)
 
     const cookies = first.get('Set-Cookie')
 
-    await request(app.server)
-      .post('/transactions')
-      .set('Cookie', cookies)
-      .send({
+    await createTransactionViaApi(
+      {
         title: 'Max 2',
         amount: MAX_AMOUNT,
         type: 'credit',
-      })
-      .expect(201)
+      },
+      cookies,
+    ).then((res) => expect(res.status).toBe(201))
 
     const positiveOverflow = await request(app.server)
       .get('/transactions/summary')
@@ -526,19 +603,19 @@ describe('Transactions routes', () => {
 
     expect(positiveOverflow.body.error).toBe('MONETARY_OVERFLOW')
 
-    const overflowSessionId = randomUUID()
+    const overflowSession = await createSessionFixture()
     const overflowTransactionId = randomUUID()
 
     await knex('transactions').insert({
       id: overflowTransactionId,
       title: 'Out-of-range stored row',
       amount_cents: MAX_AMOUNT_CENTS + 1,
-      session_id: overflowSessionId,
+      session_id: overflowSession.id,
     })
 
     const detailResponse = await request(app.server)
       .get(`/transactions/${overflowTransactionId}`)
-      .set('Cookie', `sessionId=${overflowSessionId}`)
+      .set('Cookie', overflowSession.cookieHeader)
       .expect(422)
 
     expect(detailResponse.body.error).toBe('MONETARY_OVERFLOW')
@@ -555,13 +632,392 @@ describe('Transactions routes', () => {
   })
 })
 
+describe('Server-verified anonymous sessions and isolation', () => {
+  beforeAll(async () => {
+    await resetDatabaseToLatest()
+  })
+
+  beforeEach(async () => {
+    await clearTablesIfPresent()
+  })
+
+  it('issues a secure 7-day opaque cookie separate from internal session id, stores only its hash, and reuses the session', async () => {
+    const beforeMs = Date.now()
+    const firstResponse = await createTransactionViaApi({
+      title: 'First tx',
+      amount: 100,
+      type: 'credit',
+    })
+    const afterMs = Date.now()
+
+    expect(firstResponse.status).toBe(201)
+
+    const setCookieHeader = firstResponse.get('Set-Cookie')
+    expect(setCookieHeader).toBeDefined()
+    const cookieLine = setCookieHeader![0]
+    const rawToken = extractSessionToken(setCookieHeader)
+
+    expect(rawToken).toBeDefined()
+    expect(rawToken!.length).toBeGreaterThanOrEqual(32)
+    expect(cookieLine).toContain(`Max-Age=${SESSION_TTL_SECONDS}`)
+    expect(cookieLine).toContain('Path=/')
+    expect(cookieLine).toContain('HttpOnly')
+    expect(cookieLine).toContain('SameSite=Lax')
+    // Non-production HTTP flow must omit Secure.
+    expect(cookieLine).not.toContain('Secure')
+
+    const sessions = await knex('sessions').select('*')
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0].id).not.toBe(rawToken)
+    expect(sessions[0].token_hash).toBe(hashSessionToken(rawToken!))
+    expect(sessions[0].token_hash).not.toBe(rawToken)
+
+    const expiresAtMs = parseTimestampMs(sessions[0].expires_at)
+    expect(expiresAtMs).toBeGreaterThanOrEqual(beforeMs + SESSION_TTL_MS - 2000)
+    expect(expiresAtMs).toBeLessThanOrEqual(afterMs + SESSION_TTL_MS + 2000)
+
+    // Subsequent POST reuses the existing verified session without creating a new one.
+    const secondResponse = await createTransactionViaApi(
+      {
+        title: 'Second tx',
+        amount: 25.5,
+        type: 'debit',
+      },
+      setCookieHeader,
+    )
+    expect(secondResponse.status).toBe(201)
+    expect(secondResponse.get('Set-Cookie')).toBeUndefined()
+    expect(await knex('sessions').select('id')).toHaveLength(1)
+
+    const listResponse = await request(app.server)
+      .get('/transactions')
+      .set('Cookie', setCookieHeader)
+      .expect(200)
+
+    expect(listResponse.body.transactions).toHaveLength(2)
+    expect(JSON.stringify(listResponse.body)).not.toContain(rawToken!)
+    expect(JSON.stringify(listResponse.body)).not.toContain(sessions[0].id)
+    expect(JSON.stringify(listResponse.body)).not.toContain(
+      sessions[0].token_hash,
+    )
+    for (const tx of listResponse.body.transactions) {
+      expectNoInternalFields(tx)
+    }
+  })
+
+  it('rejects missing, forged, empty, and expired sessions with 401 across all endpoints and allows a fresh POST without cookie', async () => {
+    const validSession = await createSessionFixture()
+    const expiredSession = await createSessionFixture({
+      expiresAt: new Date(Date.now() - 1000).toISOString(),
+    })
+
+    const txId = randomUUID()
+    await knex('transactions').insert({
+      id: txId,
+      title: 'Protected tx',
+      amount_cents: 1000,
+      session_id: validSession.id,
+    })
+
+    // Missing cookie on all protected routes (including DELETE) returns plain 401 without Set-Cookie.
+    for (const missingRes of [
+      await request(app.server).get('/transactions').expect(401),
+      await request(app.server).get(`/transactions/${txId}`).expect(401),
+      await request(app.server).get('/transactions/summary').expect(401),
+      await request(app.server).delete(`/transactions/${txId}`).expect(401),
+    ]) {
+      expect(missingRes.get('Set-Cookie')).toBeUndefined()
+    }
+
+    // Forged UUID, empty cookie, and expired session across ALL endpoints (including POST)
+    // return 401 AND emit a clearing Set-Cookie so browsers drop the stale cookie.
+    const rejectedCookies = [
+      `${SESSION_COOKIE_NAME}=${randomUUID()}`,
+      `${SESSION_COOKIE_NAME}=`,
+      expiredSession.cookieHeader,
+    ]
+
+    for (const badCookie of rejectedCookies) {
+      const getListRes = await request(app.server)
+        .get('/transactions')
+        .set('Cookie', badCookie)
+        .expect(401)
+      expectClearingSessionCookie(getListRes.get('Set-Cookie'), {
+        expectSecure: false,
+      })
+
+      const getDetailRes = await request(app.server)
+        .get(`/transactions/${txId}`)
+        .set('Cookie', badCookie)
+        .expect(401)
+      expectClearingSessionCookie(getDetailRes.get('Set-Cookie'), {
+        expectSecure: false,
+      })
+
+      const getSummaryRes = await request(app.server)
+        .get('/transactions/summary')
+        .set('Cookie', badCookie)
+        .expect(401)
+      expectClearingSessionCookie(getSummaryRes.get('Set-Cookie'), {
+        expectSecure: false,
+      })
+
+      const deleteRes = await request(app.server)
+        .delete(`/transactions/${txId}`)
+        .set('Cookie', badCookie)
+        .expect(401)
+      expectClearingSessionCookie(deleteRes.get('Set-Cookie'), {
+        expectSecure: false,
+      })
+
+      const postRes = await createTransactionViaApi(
+        { title: 'Should fail', amount: 10, type: 'credit' },
+        badCookie,
+      )
+      expect(postRes.status).toBe(401)
+      expectClearingSessionCookie(postRes.get('Set-Cookie'), {
+        expectSecure: false,
+      })
+    }
+
+    // Protected transaction was never deleted and no extra session was created by rejected requests.
+    const stillPresent = await knex('transactions').where('id', txId).first()
+    expect(stillPresent).toBeDefined()
+    expect(await knex('sessions').select('id')).toHaveLength(2)
+
+    // After browser drops cleared cookie, subsequent POST without cookie opens a brand-new valid session.
+    const freshResponse = await createTransactionViaApi({
+      title: 'Fresh session tx',
+      amount: 75,
+      type: 'credit',
+    })
+    expect(freshResponse.status).toBe(201)
+    const freshCookies = freshResponse.get('Set-Cookie')
+    expect(freshCookies).toBeDefined()
+
+    const freshSummary = await request(app.server)
+      .get('/transactions/summary')
+      .set('Cookie', freshCookies)
+      .expect(200)
+    expect(freshSummary.body).toEqual({ summary: { amount: 75 } })
+  })
+
+  it.each([
+    { nodeEnv: 'development', expectSecure: false },
+    { nodeEnv: 'production', expectSecure: true },
+  ])(
+    'emits real route Set-Cookie flags on creation and removal for NODE_ENV=$nodeEnv',
+    async ({ nodeEnv, expectSecure }) => {
+      const originalNodeEnv = process.env.NODE_ENV
+      let isolatedApp: Awaited<typeof import('../src/app')>['app'] | undefined
+      let isolatedKnex:
+        | Awaited<typeof import('../src/database')>['knex']
+        | undefined
+
+      try {
+        process.env.NODE_ENV = nodeEnv
+        vi.resetModules()
+
+        const appModule = await import('../src/app')
+        const dbModule = await import('../src/database')
+        isolatedApp = appModule.app
+        isolatedKnex = dbModule.knex
+        await isolatedApp.ready()
+
+        const createRes = await request(isolatedApp.server)
+          .post('/transactions')
+          .send({
+            title: `Env ${nodeEnv} tx`,
+            amount: 33.5,
+            type: 'credit',
+          })
+          .expect(201)
+
+        const createSetCookie = createRes.get('Set-Cookie')
+        expect(createSetCookie).toBeDefined()
+        const createLine = createSetCookie![0]
+        expect(createLine).toContain(`Max-Age=${SESSION_TTL_SECONDS}`)
+        expect(createLine).toContain('Path=/')
+        expect(createLine).toContain('HttpOnly')
+        expect(createLine).toContain('SameSite=Lax')
+
+        if (expectSecure) {
+          expect(createLine).toContain('Secure')
+        } else {
+          expect(createLine).not.toContain('Secure')
+          // Validate full HTTP reuse flow in development.
+          const listRes = await request(isolatedApp.server)
+            .get('/transactions')
+            .set('Cookie', createSetCookie!)
+            .expect(200)
+          expect(listRes.body.transactions).toHaveLength(1)
+        }
+
+        // Validate Set-Cookie removal attributes on both protected route and POST.
+        const staleCookie = `${SESSION_COOKIE_NAME}=${randomUUID()}`
+
+        const getRejected = await request(isolatedApp.server)
+          .get('/transactions')
+          .set('Cookie', staleCookie)
+          .expect(401)
+        expectClearingSessionCookie(getRejected.get('Set-Cookie'), {
+          expectSecure,
+        })
+
+        const postRejected = await request(isolatedApp.server)
+          .post('/transactions')
+          .set('Cookie', staleCookie)
+          .send({
+            title: 'Rejected in env',
+            amount: 10,
+            type: 'credit',
+          })
+          .expect(401)
+        expectClearingSessionCookie(postRejected.get('Set-Cookie'), {
+          expectSecure,
+        })
+      } finally {
+        if (isolatedApp) {
+          await isolatedApp.close()
+        }
+        if (isolatedKnex) {
+          await isolatedKnex.destroy()
+        }
+        process.env.NODE_ENV = originalNodeEnv
+        vi.resetModules()
+      }
+    },
+  )
+
+  it('strictly isolates list, detail, summary, and deletion between two active sessions', async () => {
+    const resA = await createTransactionViaApi({
+      title: 'Session A credit',
+      amount: 500,
+      type: 'credit',
+    })
+    expect(resA.status).toBe(201)
+    const cookiesA = resA.get('Set-Cookie')
+
+    const resB = await createTransactionViaApi({
+      title: 'Session B credit',
+      amount: 120,
+      type: 'credit',
+    })
+    expect(resB.status).toBe(201)
+    const cookiesB = resB.get('Set-Cookie')
+
+    const listA = await request(app.server)
+      .get('/transactions')
+      .set('Cookie', cookiesA)
+      .expect(200)
+    expect(listA.body.transactions).toHaveLength(1)
+    expect(listA.body.transactions[0].title).toBe('Session A credit')
+
+    const txIdA = listA.body.transactions[0].id
+
+    const listB = await request(app.server)
+      .get('/transactions')
+      .set('Cookie', cookiesB)
+      .expect(200)
+    expect(listB.body.transactions).toHaveLength(1)
+    expect(listB.body.transactions[0].title).toBe('Session B credit')
+
+    // Session B cannot read Session A's detail or see A's funds in summary.
+    const crossDetail = await request(app.server)
+      .get(`/transactions/${txIdA}`)
+      .set('Cookie', cookiesB)
+      .expect(200)
+    expect(crossDetail.body.transaction).toBeUndefined()
+
+    const summaryB = await request(app.server)
+      .get('/transactions/summary')
+      .set('Cookie', cookiesB)
+      .expect(200)
+    expect(summaryB.body).toEqual({ summary: { amount: 120 } })
+
+    // Session B cannot delete Session A's transaction.
+    await request(app.server)
+      .delete(`/transactions/${txIdA}`)
+      .set('Cookie', cookiesB)
+      .expect(200)
+
+    const detailAAfterCrossDelete = await request(app.server)
+      .get(`/transactions/${txIdA}`)
+      .set('Cookie', cookiesA)
+      .expect(200)
+    expect(detailAAfterCrossDelete.body.transaction).toEqual(
+      expect.objectContaining({
+        id: txIdA,
+        title: 'Session A credit',
+        amount: 500,
+      }),
+    )
+  })
+
+  it('rolls back session creation atomically and emits no cookie when inserting the first transaction fails', async () => {
+    const sentinelTitle = '__FORCE_TX_FAILURE__'
+
+    if (isSqlite) {
+      await knex.raw(`
+        CREATE TRIGGER fail_first_tx_insert
+        BEFORE INSERT ON transactions
+        WHEN NEW.title = '${sentinelTitle}'
+        BEGIN
+          SELECT RAISE(ABORT, 'Simulated transaction insert failure');
+        END
+      `)
+    } else {
+      await knex.raw(`
+        CREATE OR REPLACE FUNCTION fail_first_tx_insert_fn() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.title = '${sentinelTitle}' THEN
+            RAISE EXCEPTION 'Simulated transaction insert failure';
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+      `)
+      await knex.raw(`
+        CREATE TRIGGER fail_first_tx_insert
+        BEFORE INSERT ON transactions
+        FOR EACH ROW EXECUTE FUNCTION fail_first_tx_insert_fn()
+      `)
+    }
+
+    try {
+      const response = await createTransactionViaApi({
+        title: sentinelTitle,
+        amount: 50,
+        type: 'credit',
+      })
+
+      expect(response.status).toBe(500)
+      expect(response.get('Set-Cookie')).toBeUndefined()
+      expect(await knex('sessions').select('id')).toHaveLength(0)
+      expect(await knex('transactions').select('id')).toHaveLength(0)
+    } finally {
+      if (isSqlite) {
+        await knex.raw('DROP TRIGGER IF EXISTS fail_first_tx_insert')
+      } else {
+        await knex.raw(
+          'DROP TRIGGER IF EXISTS fail_first_tx_insert ON transactions',
+        )
+        await knex.raw('DROP FUNCTION IF EXISTS fail_first_tx_insert_fn()')
+      }
+    }
+  })
+})
+
 describe('Monetary migration compatibility (pre-existing database)', () => {
   afterAll(async () => {
     await resetDatabaseToLatest()
   })
 
-  it('preserves records, signs, IDs, nullable session_id, created_at, and index when migrating up', async () => {
-    await resetDatabaseToLegacySchema()
+  it('preserves records, signs, IDs, nullable session_id, created_at, and index when applying amount_cents migration explicitly', async () => {
+    await resetDatabaseToMigrations([
+      MIGRATIONS.createTransactions,
+      MIGRATIONS.addSessionId,
+    ])
 
     const sessionA = randomUUID()
     const sessionB = randomUUID()
@@ -620,7 +1076,7 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
       ).map((row) => [row.id, normalizeTimestamp(row.created_at)]),
     )
 
-    runKnex('migrate:latest')
+    runKnex('migrate:up', MIGRATIONS.amountCents)
 
     expect(await knex.schema.hasColumn('transactions', 'amount_cents')).toBe(
       true,
@@ -693,9 +1149,12 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
       )
     }
 
+    // Apply sessions migration next and verify migrated totals through HTTP API.
+    runKnex('migrate:up', MIGRATIONS.sessions)
+
     const summaryA = await request(app.server)
       .get('/transactions/summary')
-      .set('Cookie', `sessionId=${sessionA}`)
+      .set('Cookie', `${SESSION_COOKIE_NAME}=${sessionA}`)
       .expect(200)
 
     // 5000.00 + 0.10 - 2000.55 = 2999.55
@@ -707,7 +1166,7 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
 
     const summaryB = await request(app.server)
       .get('/transactions/summary')
-      .set('Cookie', `sessionId=${sessionB}`)
+      .set('Cookie', `${SESSION_COOKIE_NAME}=${sessionB}`)
       .expect(200)
 
     expect(summaryB.body).toEqual({
@@ -717,8 +1176,11 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
     })
   })
 
-  it('aborts migration explicitly without silent rounding when legacy data has sub-cent precision', async () => {
-    await resetDatabaseToLegacySchema()
+  it('aborts amount_cents migration explicitly without silent rounding when legacy data has sub-cent precision', async () => {
+    await resetDatabaseToMigrations([
+      MIGRATIONS.createTransactions,
+      MIGRATIONS.addSessionId,
+    ])
 
     const invalidId = randomUUID()
     const extraInvalidId = randomUUID()
@@ -758,7 +1220,7 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
     await knex<Record<string, unknown>>('transactions').insert(legacyRows)
 
     expectKnexFailure(
-      ['migrate:latest'],
+      ['migrate:up', MIGRATIONS.amountCents],
       new RegExp(
         `Migration \\(up\\) aborted.*${invalidId}.*precision exceeds 2 decimal places`,
       ),
@@ -769,12 +1231,16 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
       false,
     )
 
-    const rowsAfterFailure = await knex('transactions').select('id')
-    expect(rowsAfterFailure).toHaveLength(legacyRows.length)
+    expect(await knex('transactions').select('id')).toHaveLength(
+      legacyRows.length,
+    )
   })
 
-  it('aborts migration explicitly without silent truncation when legacy data exceeds supported range', async () => {
-    await resetDatabaseToLegacySchema()
+  it('aborts amount_cents migration explicitly without silent truncation when legacy data exceeds supported range', async () => {
+    await resetDatabaseToMigrations([
+      MIGRATIONS.createTransactions,
+      MIGRATIONS.addSessionId,
+    ])
 
     const outOfRangeId = randomUUID()
     const sessionId = randomUUID()
@@ -793,7 +1259,7 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
     })
 
     expectKnexFailure(
-      ['migrate:latest'],
+      ['migrate:up', MIGRATIONS.amountCents],
       new RegExp(`Migration \\(up\\) aborted.*${outOfRangeId}.*exceeds`),
     )
 
@@ -802,12 +1268,15 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
       false,
     )
 
-    const rowsAfterFailure = await knex('transactions').select('id')
-    expect(rowsAfterFailure).toHaveLength(1)
+    expect(await knex('transactions').select('id')).toHaveLength(1)
   })
 
-  it('rolls back cleanly within decimal(10,2) range and aborts rollback when a row would overflow decimal(10,2)', async () => {
-    await resetDatabaseToLatest()
+  it('rolls back amount_cents migration cleanly within decimal(10,2) range and aborts rollback when a row would overflow decimal(10,2)', async () => {
+    await resetDatabaseToMigrations([
+      MIGRATIONS.createTransactions,
+      MIGRATIONS.addSessionId,
+      MIGRATIONS.amountCents,
+    ])
 
     const sessionId = randomUUID()
     const withinRangeId = randomUUID()
@@ -824,7 +1293,7 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
       .select('created_at')
       .first()) as { created_at: string | Date }
 
-    runKnex('migrate:down')
+    runKnex('migrate:down', MIGRATIONS.amountCents)
 
     expect(await knex.schema.hasColumn('transactions', 'amount')).toBe(true)
     expect(await knex.schema.hasColumn('transactions', 'amount_cents')).toBe(
@@ -842,7 +1311,7 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
       normalizeTimestamp(beforeRollback.created_at),
     )
 
-    runKnex('migrate:latest')
+    runKnex('migrate:up', MIGRATIONS.amountCents)
 
     const exceedsLegacyId = randomUUID()
     await knex('transactions').insert({
@@ -853,7 +1322,7 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
     })
 
     expectKnexFailure(
-      ['migrate:down'],
+      ['migrate:down', MIGRATIONS.amountCents],
       new RegExp(
         `Migration \\(down\\) aborted.*${exceedsLegacyId}.*legacy decimal\\(10, 2\\)`,
       ),
@@ -865,9 +1334,12 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
   })
 
   it.skipIf(isSqlite)(
-    'blocks concurrent PostgreSQL writes during up and down migrations via ACCESS EXCLUSIVE lock',
+    'blocks concurrent PostgreSQL writes during amount_cents up and down migrations via ACCESS EXCLUSIVE lock',
     async () => {
-      await resetDatabaseToLegacySchema()
+      await resetDatabaseToMigrations([
+        MIGRATIONS.createTransactions,
+        MIGRATIONS.addSessionId,
+      ])
 
       const rowId = randomUUID()
       const sessionId = randomUUID()
@@ -879,7 +1351,6 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
         amount: '10.00',
       })
 
-      // 1. Verify up() locks transactions before reading/backfilling
       const upTrx = await knex.transaction()
       try {
         await migrateUpAmountCents(upTrx)
@@ -898,8 +1369,6 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
 
         expect(lockErrorCode).toBe('55P03')
 
-        // Queue a concurrent legacy UPDATE without timeout, then commit migration:
-        // it must wait for the lock and fail cleanly once amount is dropped.
         const queuedUpdatePromise = knex<Record<string, unknown>>(
           'transactions',
         )
@@ -929,7 +1398,6 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
       expect(String(migratedRow?.amount_cents)).toBe('1000')
       expect(await hasSessionIdIndex()).toBe(true)
 
-      // 2. Verify down() also locks transactions before reading/backfilling
       const downTrx = await knex.transaction()
       try {
         await migrateDownAmountCents(downTrx)
@@ -961,6 +1429,272 @@ describe('Monetary migration compatibility (pre-existing database)', () => {
         .first()) as { amount: string }
       expect(revertedRow.amount).toBe('10.00')
       expect(await hasSessionIdIndex()).toBe(true)
+    },
+  )
+})
+
+describe('Sessions migration compatibility (pre-existing database)', () => {
+  afterAll(async () => {
+    await resetDatabaseToLatest()
+  })
+
+  it('backfills valid legacy UUID sessions with hashed tokens and limited TTL while preserving null/historical rows and supporting legacy-only rollback', async () => {
+    await resetDatabaseToMigrations([
+      MIGRATIONS.createTransactions,
+      MIGRATIONS.addSessionId,
+      MIGRATIONS.amountCents,
+    ])
+
+    const legacySessionA = randomUUID()
+    const legacySessionB = randomUUID()
+    const txAId = randomUUID()
+    const txBId = randomUUID()
+    const nullSessionTxId = randomUUID()
+    const invalidLegacyTxId = randomUUID()
+
+    const preExistingRows: Array<Record<string, unknown>> = [
+      {
+        id: txAId,
+        session_id: legacySessionA,
+        title: 'Legacy A',
+        amount_cents: 15000,
+      },
+      {
+        id: txBId,
+        session_id: legacySessionB,
+        title: 'Legacy B',
+        amount_cents: -4000,
+      },
+      {
+        id: nullSessionTxId,
+        session_id: null,
+        title: 'Historical null session',
+        amount_cents: 9900,
+      },
+    ]
+
+    if (isSqlite) {
+      preExistingRows.push({
+        id: invalidLegacyTxId,
+        session_id: 'legacy-non-uuid-id',
+        title: 'Historical malformed session',
+        amount_cents: 1200,
+      })
+    }
+
+    await knex<Record<string, unknown>>('transactions').insert(preExistingRows)
+
+    const beforeMigrationMs = Date.now()
+    runKnex('migrate:up', MIGRATIONS.sessions)
+    const afterMigrationMs = Date.now()
+
+    expect(await knex.schema.hasTable('sessions')).toBe(true)
+
+    const backfilledSessions = await knex('sessions').select('*')
+    expect(backfilledSessions).toHaveLength(2)
+
+    const sessionRowA = backfilledSessions.find((s) => s.id === legacySessionA)
+    const sessionRowB = backfilledSessions.find((s) => s.id === legacySessionB)
+    expect(sessionRowA).toBeDefined()
+    expect(sessionRowB).toBeDefined()
+    expect(sessionRowA!.token_hash).toBe(hashSessionToken(legacySessionA))
+    expect(sessionRowA!.token_hash).not.toBe(legacySessionA)
+
+    const expiresAtMs = parseTimestampMs(sessionRowA!.expires_at)
+    expect(expiresAtMs).toBeGreaterThanOrEqual(
+      beforeMigrationMs + SESSION_TTL_MS - 2000,
+    )
+    expect(expiresAtMs).toBeLessThanOrEqual(
+      afterMigrationMs + SESSION_TTL_MS + 2000,
+    )
+
+    // Null/historical rows remain untouched and unassigned.
+    const nullRowAfterMigration = await knex('transactions')
+      .where('id', nullSessionTxId)
+      .first()
+    expect(nullRowAfterMigration).toBeDefined()
+    expect(nullRowAfterMigration!.session_id).toBeNull()
+
+    if (isSqlite) {
+      const malformedRow = await knex('transactions')
+        .where('id', invalidLegacyTxId)
+        .first()
+      expect(malformedRow).toBeDefined()
+      expect(malformedRow!.session_id).toBe('legacy-non-uuid-id')
+    }
+
+    // Legacy UUID cookie associated with transactions works during transition window.
+    const legacyListA = await request(app.server)
+      .get('/transactions')
+      .set('Cookie', `${SESSION_COOKIE_NAME}=${legacySessionA}`)
+      .expect(200)
+    expect(legacyListA.body.transactions).toEqual([
+      expect.objectContaining({ id: txAId, title: 'Legacy A', amount: 150 }),
+    ])
+    expectNoInternalFields(legacyListA.body.transactions[0])
+
+    // Unassociated forged UUID cookie is rejected with 401 and cleared.
+    const forgedRes = await request(app.server)
+      .get('/transactions')
+      .set('Cookie', `${SESSION_COOKIE_NAME}=${randomUUID()}`)
+      .expect(401)
+    expectClearingSessionCookie(forgedRes.get('Set-Cookie'), {
+      expectSecure: false,
+    })
+
+    // Once transition window expires, legacy UUID cookie returns 401 and emits clearing Set-Cookie.
+    await knex('sessions')
+      .where('id', legacySessionA)
+      .update({ expires_at: new Date(Date.now() - 1000).toISOString() })
+
+    const expiredLegacyRes = await request(app.server)
+      .get('/transactions')
+      .set('Cookie', `${SESSION_COOKIE_NAME}=${legacySessionA}`)
+      .expect(401)
+    expectClearingSessionCookie(expiredLegacyRes.get('Set-Cookie'), {
+      expectSecure: false,
+    })
+
+    // Rollback succeeds cleanly when only legacy-compatible transactions exist, preserving all history.
+    runKnex('migrate:down', MIGRATIONS.sessions)
+
+    expect(await knex.schema.hasTable('sessions')).toBe(false)
+    const remainingTransactions = await knex('transactions').select(
+      'id',
+      'session_id',
+    )
+    expect(remainingTransactions).toHaveLength(preExistingRows.length)
+    expect(
+      remainingTransactions.find((row) => row.id === nullSessionTxId)
+        ?.session_id,
+    ).toBeNull()
+  })
+
+  it('aborts sessions migration rollback without losing schema, credentials, or rows when opaque-token sessions own transactions', async () => {
+    await resetDatabaseToLatest()
+
+    // Also include a legacy null-session historical row to verify it stays intact too.
+    const nullTxId = randomUUID()
+    await knex('transactions').insert({
+      id: nullTxId,
+      session_id: null,
+      title: 'Historical null row',
+      amount_cents: 500,
+    })
+
+    // Create a new anonymous session with opaque token + transaction via API.
+    const createRes = await createTransactionViaApi({
+      title: 'Opaque session tx',
+      amount: 88.5,
+      type: 'credit',
+    })
+    expect(createRes.status).toBe(201)
+    const cookies = createRes.get('Set-Cookie')!
+
+    const [opaqueSession] = await knex('sessions').select('*')
+    expect(opaqueSession).toBeDefined()
+
+    // New user must not inherit historical null-session row.
+    const listBeforeRollback = await request(app.server)
+      .get('/transactions')
+      .set('Cookie', cookies)
+      .expect(200)
+    expect(listBeforeRollback.body.transactions).toHaveLength(1)
+    expect(listBeforeRollback.body.transactions[0].title).toBe(
+      'Opaque session tx',
+    )
+
+    // Rollback must refuse to drop sessions because opaque-token client credentials cannot be recovered.
+    expectKnexFailure(
+      ['migrate:down', MIGRATIONS.sessions],
+      new RegExp(
+        `Migration \\(down\\) aborted.*opaque-token session.*${opaqueSession.id}`,
+      ),
+    )
+
+    // Schema, credentials, and rows must all remain intact and usable after refusal.
+    expect(await knex.schema.hasTable('sessions')).toBe(true)
+    expect(await knex('sessions').select('id')).toHaveLength(1)
+    expect(await knex('transactions').select('id')).toHaveLength(2)
+
+    const listAfterRefusal = await request(app.server)
+      .get('/transactions')
+      .set('Cookie', cookies)
+      .expect(200)
+    expect(listAfterRefusal.body.transactions).toEqual([
+      expect.objectContaining({
+        title: 'Opaque session tx',
+        amount: 88.5,
+      }),
+    ])
+  })
+
+  it.skipIf(isSqlite)(
+    'blocks concurrent PostgreSQL writes to both transactions and sessions during sessions down migration',
+    async () => {
+      await resetDatabaseToMigrations([
+        MIGRATIONS.createTransactions,
+        MIGRATIONS.addSessionId,
+        MIGRATIONS.amountCents,
+      ])
+
+      const legacySessionId = randomUUID()
+      const txId = randomUUID()
+      await knex('transactions').insert({
+        id: txId,
+        session_id: legacySessionId,
+        title: 'Legacy row for lock test',
+        amount_cents: 1000,
+      })
+
+      runKnex('migrate:up', MIGRATIONS.sessions)
+
+      const downTrx = await knex.transaction()
+      try {
+        await migrateDownSessions(downTrx)
+
+        let txLockErrorCode: string | undefined
+        try {
+          await knex.transaction(async (concurrentTrx) => {
+            await concurrentTrx.raw("SET LOCAL lock_timeout = '150ms'")
+            await concurrentTrx('transactions')
+              .where('id', txId)
+              .update({ title: 'Concurrent write' })
+          })
+        } catch (error) {
+          txLockErrorCode = (error as { code?: string }).code
+        }
+        expect(txLockErrorCode).toBe('55P03')
+
+        let sessionsLockErrorCode: string | undefined
+        try {
+          await knex.transaction(async (concurrentTrx) => {
+            await concurrentTrx.raw("SET LOCAL lock_timeout = '150ms'")
+            const creds = createSessionCredentials()
+            await concurrentTrx('sessions').insert({
+              id: creds.id,
+              token_hash: creds.tokenHash,
+              expires_at: creds.expiresAt,
+            })
+          })
+        } catch (error) {
+          sessionsLockErrorCode = (error as { code?: string }).code
+        }
+        expect(sessionsLockErrorCode).toBe('55P03')
+
+        await downTrx.commit()
+        await knex('knex_migrations')
+          .where('name', MIGRATIONS.sessions)
+          .delete()
+      } catch (error) {
+        if (!downTrx.isCompleted()) {
+          await downTrx.rollback()
+        }
+        throw error
+      }
+
+      expect(await knex.schema.hasTable('sessions')).toBe(false)
+      expect(await knex('transactions').where('id', txId).first()).toBeDefined()
     },
   )
 })

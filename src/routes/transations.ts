@@ -7,20 +7,28 @@ import {
 import { z } from 'zod'
 import { randomUUID } from 'crypto'
 import { knex } from '../database'
-import { checkSessionIdExists } from '../middleware/check-session-id-exists'
+import { env } from '../env'
+import {
+  authenticatePresentSessionCookie,
+  checkSessionIdExists,
+} from '../middleware/check-session-id-exists'
 import {
   MonetaryOverflowError,
   centsToAmount,
   isDatabaseIntegerOverflowError,
   parseAmountToCents,
 } from '../utils/money'
+import {
+  SESSION_COOKIE_NAME,
+  createSessionCredentials,
+  getSessionCookieOptions,
+} from '../utils/session'
 
 interface TransactionRow {
   id: string
   title: string
   amount_cents: string | number
   created_at: string | Date
-  session_id: string | null
 }
 
 interface TransactionResponse {
@@ -28,14 +36,13 @@ interface TransactionResponse {
   title: string
   amount: number
   created_at: string | Date
-  session_id: string | null
 }
 
 interface SummaryRow {
   amount_cents: string | number | null
 }
 
-function selectSessionTransactions(sessionId: string | undefined) {
+function selectSessionTransactions(sessionId: string) {
   return knex<TransactionRow>('transactions')
     .where('session_id', sessionId)
     .select(
@@ -43,7 +50,6 @@ function selectSessionTransactions(sessionId: string | undefined) {
       'title',
       knex.raw('CAST(amount_cents AS TEXT) AS amount_cents'),
       'created_at',
-      'session_id',
     )
 }
 
@@ -58,7 +64,7 @@ function serializeTransaction(row: TransactionRow): TransactionResponse {
 
 export async function transationsRoutes(app: FastifyInstance) {
   app.get('/', { preHandler: [checkSessionIdExists] }, async (request) => {
-    const { sessionId } = request.cookies
+    const sessionId = request.sessionId!
 
     const rows = (await selectSessionTransactions(
       sessionId,
@@ -74,7 +80,7 @@ export async function transationsRoutes(app: FastifyInstance) {
       id: z.string().uuid(),
     })
 
-    const { sessionId } = request.cookies
+    const sessionId = request.sessionId!
 
     const { id } = getTransactionParamsSchema.parse(request.params)
 
@@ -91,7 +97,7 @@ export async function transationsRoutes(app: FastifyInstance) {
     '/summary',
     { preHandler: [checkSessionIdExists] },
     async (request) => {
-      const { sessionId } = request.cookies
+      const sessionId = request.sessionId!
 
       let summaryRow: SummaryRow | undefined
 
@@ -154,6 +160,18 @@ export async function transationsRoutes(app: FastifyInstance) {
     )
 
     createScope.post('/', async (request, reply) => {
+      let verifiedSessionId: string | undefined
+
+      if (request.cookies[SESSION_COOKIE_NAME] !== undefined) {
+        const sessionId = await authenticatePresentSessionCookie(request, reply)
+
+        if (!sessionId) {
+          return reply
+        }
+
+        verifiedSessionId = sessionId
+      }
+
       const createTransactionBodySchema = z.object({
         title: z.string(),
         amount: z.custom<LosslessNumber>(
@@ -173,40 +191,60 @@ export async function transationsRoutes(app: FastifyInstance) {
       const signedAmountCents =
         type === 'credit' ? positiveAmountCents : -positiveAmountCents
 
-      let sessionId = request.cookies.sessionId
-
-      if (!sessionId) {
-        sessionId = randomUUID()
-
-        reply.cookie('sessionId', sessionId, {
-          path: '/',
-          maxAge: 1000 * 60 * 60 * 24 * 7, // 7 days
+      if (verifiedSessionId) {
+        await knex('transactions').insert({
+          id: randomUUID(),
+          title,
+          amount_cents: signedAmountCents,
+          session_id: verifiedSessionId,
         })
+
+        return reply.status(201).send()
       }
 
-      await knex('transactions').insert({
-        id: randomUUID(),
-        title,
-        amount_cents: signedAmountCents,
-        session_id: sessionId,
+      const credentials = createSessionCredentials()
+
+      await knex.transaction(async (trx) => {
+        await trx('sessions').insert({
+          id: credentials.id,
+          token_hash: credentials.tokenHash,
+          expires_at: credentials.expiresAt,
+        })
+
+        await trx('transactions').insert({
+          id: randomUUID(),
+          title,
+          amount_cents: signedAmountCents,
+          session_id: credentials.id,
+        })
       })
+
+      reply.cookie(
+        SESSION_COOKIE_NAME,
+        credentials.token,
+        getSessionCookieOptions(env.NODE_ENV === 'production'),
+      )
 
       return reply.status(201).send()
     })
   })
 
-  app.delete('/:id', async (request) => {
-    const getTransactionParamsSchema = z.object({
-      id: z.string().uuid(),
-    })
+  app.delete(
+    '/:id',
+    { preHandler: [checkSessionIdExists] },
+    async (request) => {
+      const getTransactionParamsSchema = z.object({
+        id: z.string().uuid(),
+      })
 
-    const { sessionId } = request.cookies
+      const sessionId = request.sessionId!
 
-    const { id } = getTransactionParamsSchema.parse(request.params)
+      const { id } = getTransactionParamsSchema.parse(request.params)
 
-    await knex('transactions')
-      .where('id', id)
-      .andWhere('session_id', sessionId)
-      .delete()
-  })
+      await knex('transactions')
+        .where('id', id)
+        .andWhere('session_id', sessionId)
+        .delete()
+    },
+  )
 }
