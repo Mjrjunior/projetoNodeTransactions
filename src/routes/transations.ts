@@ -22,7 +22,27 @@ import {
   SESSION_COOKIE_NAME,
   createSessionCredentials,
   getSessionCookieOptions,
+  toIsoUtcTimestamp,
 } from '../utils/session'
+
+const MAX_TRANSACTION_TITLE_LENGTH = 200
+
+const TRANSACTION_NOT_FOUND_BODY = {
+  error: 'Transaction not found',
+} as const
+
+const transactionParamsSchema = z.object({
+  id: z.string().uuid(),
+})
+
+const createTransactionBodySchema = z.object({
+  title: z.string().trim().min(1).max(MAX_TRANSACTION_TITLE_LENGTH),
+  amount: z.custom<LosslessNumber>(
+    (value) => isLosslessNumber(value),
+    'Expected number.',
+  ),
+  type: z.enum(['credit', 'debit']),
+})
 
 interface TransactionRow {
   id: string
@@ -35,7 +55,7 @@ interface TransactionResponse {
   id: string
   title: string
   amount: number
-  created_at: string | Date
+  created_at: string
 }
 
 interface SummaryRow {
@@ -54,11 +74,12 @@ function selectSessionTransactions(sessionId: string) {
 }
 
 function serializeTransaction(row: TransactionRow): TransactionResponse {
-  const { amount_cents: amountCents, ...rest } = row
+  const { amount_cents: amountCents, created_at: createdAt, ...rest } = row
 
   return {
     ...rest,
     amount: centsToAmount(amountCents),
+    created_at: toIsoUtcTimestamp(createdAt),
   }
 }
 
@@ -75,23 +96,26 @@ export async function transationsRoutes(app: FastifyInstance) {
     }
   })
 
-  app.get('/:id', { preHandler: [checkSessionIdExists] }, async (request) => {
-    const getTransactionParamsSchema = z.object({
-      id: z.string().uuid(),
-    })
+  app.get(
+    '/:id',
+    { preHandler: [checkSessionIdExists] },
+    async (request, reply) => {
+      const sessionId = request.sessionId!
+      const { id } = transactionParamsSchema.parse(request.params)
 
-    const sessionId = request.sessionId!
+      const row = (await selectSessionTransactions(sessionId)
+        .andWhere('id', id)
+        .first()) as TransactionRow | undefined
 
-    const { id } = getTransactionParamsSchema.parse(request.params)
+      if (!row) {
+        return reply.status(404).send(TRANSACTION_NOT_FOUND_BODY)
+      }
 
-    const row = (await selectSessionTransactions(sessionId)
-      .andWhere('id', id)
-      .first()) as TransactionRow | undefined
-
-    return {
-      transaction: row ? serializeTransaction(row) : undefined,
-    }
-  })
+      return {
+        transaction: serializeTransaction(row),
+      }
+    },
+  )
 
   app.get(
     '/summary',
@@ -172,15 +196,6 @@ export async function transationsRoutes(app: FastifyInstance) {
         verifiedSessionId = sessionId
       }
 
-      const createTransactionBodySchema = z.object({
-        title: z.string(),
-        amount: z.custom<LosslessNumber>(
-          (value) => isLosslessNumber(value),
-          'Expected number.',
-        ),
-        type: z.enum(['credit', 'debit']),
-      })
-
       const { title, amount, type } = createTransactionBodySchema.parse(
         request.body,
       )
@@ -232,19 +247,20 @@ export async function transationsRoutes(app: FastifyInstance) {
   app.delete(
     '/:id',
     { preHandler: [checkSessionIdExists] },
-    async (request) => {
-      const getTransactionParamsSchema = z.object({
-        id: z.string().uuid(),
-      })
-
+    async (request, reply) => {
       const sessionId = request.sessionId!
+      const { id } = transactionParamsSchema.parse(request.params)
 
-      const { id } = getTransactionParamsSchema.parse(request.params)
-
-      await knex('transactions')
+      const deletedCount = await knex('transactions')
         .where('id', id)
         .andWhere('session_id', sessionId)
         .delete()
+
+      if (deletedCount === 0) {
+        return reply.status(404).send(TRANSACTION_NOT_FOUND_BODY)
+      }
+
+      return reply.status(204).send()
     },
   )
 }

@@ -27,6 +27,7 @@ import {
   createSessionCredentials,
   hashSessionToken,
   parseTimestampMs,
+  toIsoUtcTimestamp,
 } from '../src/utils/session'
 import {
   down as migrateDownAmountCents,
@@ -35,6 +36,8 @@ import {
 import { down as migrateDownSessions } from '../db/migrations/20261216190000_create-sessions-and-backfill-legacy-sessions'
 
 const isSqlite = String(knex.client.config.client ?? '').startsWith('sqlite')
+const ISO_UTC_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+const NOT_FOUND_ERROR_BODY = { error: 'Transaction not found' }
 
 const MIGRATIONS = {
   createTransactions: '20230909004249_create-transactions.ts',
@@ -322,10 +325,20 @@ describe('Transactions routes', () => {
 
     const idTransaction = listTransactionsResponse.body.transactions[0].id
 
-    await request(app.server)
+    const deleteResponse = await request(app.server)
       .delete(`/transactions/${idTransaction}`)
       .set('Cookie', cookies)
-      .expect(200)
+      .expect(204)
+
+    expect(deleteResponse.text).toBe('')
+
+    // Repeating delete on an already-deleted UUID returns 404.
+    const secondDeleteResponse = await request(app.server)
+      .delete(`/transactions/${idTransaction}`)
+      .set('Cookie', cookies)
+      .expect(404)
+
+    expect(secondDeleteResponse.body).toEqual(NOT_FOUND_ERROR_BODY)
 
     const listTransactionsResponse1 = await request(app.server)
       .get('/transactions')
@@ -333,6 +346,138 @@ describe('Transactions routes', () => {
       .expect(200)
 
     expect(listTransactionsResponse1.body.transactions).toEqual([])
+  })
+
+  it('validates malformed UUIDs with 400 on GET and DELETE when authenticated and preserves 401 when unauthenticated', async () => {
+    const session = await createSessionFixture()
+
+    const badGet = await request(app.server)
+      .get('/transactions/not-a-uuid')
+      .set('Cookie', session.cookieHeader)
+      .expect(400)
+    expect(badGet.body.error).toBe('ValidationError')
+
+    const badDelete = await request(app.server)
+      .delete('/transactions/not-a-uuid')
+      .set('Cookie', session.cookieHeader)
+      .expect(400)
+    expect(badDelete.body.error).toBe('ValidationError')
+
+    const staleCookie = `${SESSION_COOKIE_NAME}=${randomUUID()}`
+
+    const unauthGet = await request(app.server)
+      .get('/transactions/not-a-uuid')
+      .set('Cookie', staleCookie)
+      .expect(401)
+    expectClearingSessionCookie(unauthGet.get('Set-Cookie'), {
+      expectSecure: false,
+    })
+
+    const unauthDelete = await request(app.server)
+      .delete('/transactions/not-a-uuid')
+      .set('Cookie', staleCookie)
+      .expect(401)
+    expectClearingSessionCookie(unauthDelete.get('Set-Cookie'), {
+      expectSecure: false,
+    })
+  })
+
+  it('trims valid titles up to 200 characters and rejects empty, whitespace-only, or oversized titles with 400', async () => {
+    for (const invalidTitle of ['', '   \t\n  ', 'a'.repeat(201)]) {
+      const invalidRes = await createTransactionViaApi({
+        title: invalidTitle,
+        amount: 10,
+        type: 'credit',
+      })
+      expect(invalidRes.status).toBe(400)
+      expect(invalidRes.body.error).toBe('ValidationError')
+      expect(invalidRes.get('Set-Cookie')).toBeUndefined()
+    }
+
+    expect(await knex('transactions').select('id')).toHaveLength(0)
+    expect(await knex('sessions').select('id')).toHaveLength(0)
+
+    const trimmedRes = await createTransactionViaApi({
+      title: '  Salary bonus  ',
+      amount: 100,
+      type: 'credit',
+    })
+    expect(trimmedRes.status).toBe(201)
+    const cookies = trimmedRes.get('Set-Cookie')
+
+    const maxTitle = 'b'.repeat(200)
+    const boundaryRes = await createTransactionViaApi(
+      {
+        title: `  ${maxTitle}  `,
+        amount: 20,
+        type: 'credit',
+      },
+      cookies,
+    )
+    expect(boundaryRes.status).toBe(201)
+
+    const listRes = await request(app.server)
+      .get('/transactions')
+      .set('Cookie', cookies)
+      .expect(200)
+
+    expect(
+      listRes.body.transactions.map((tx: { title: string }) => tx.title),
+    ).toEqual(expect.arrayContaining(['Salary bonus', maxTitle]))
+  })
+
+  it('normalizes created_at to ISO 8601 UTC consistently across list and detail for new and pre-existing timestamps', async () => {
+    const createRes = await createTransactionViaApi({
+      title: 'Fresh timestamp tx',
+      amount: 42,
+      type: 'credit',
+    })
+    expect(createRes.status).toBe(201)
+    const cookies = createRes.get('Set-Cookie')
+
+    const listRes = await request(app.server)
+      .get('/transactions')
+      .set('Cookie', cookies)
+      .expect(200)
+    const createdTx = listRes.body.transactions[0]
+    expect(createdTx.created_at).toMatch(ISO_UTC_TIMESTAMP_REGEX)
+
+    const detailRes = await request(app.server)
+      .get(`/transactions/${createdTx.id}`)
+      .set('Cookie', cookies)
+      .expect(200)
+    expect(detailRes.body.transaction.created_at).toBe(createdTx.created_at)
+
+    // Pre-existing timestamp stored in SQLite format / UTC timestamp normalizes identically.
+    const session = await createSessionFixture()
+    const legacyTsTxId = randomUUID()
+    await knex('transactions').insert({
+      id: legacyTsTxId,
+      session_id: session.id,
+      title: 'Pre-existing timestamp tx',
+      amount_cents: 1500,
+      created_at: isSqlite ? '2024-01-15 10:30:00' : '2024-01-15T10:30:00.000Z',
+    })
+
+    const legacyList = await request(app.server)
+      .get('/transactions')
+      .set('Cookie', session.cookieHeader)
+      .expect(200)
+    expect(legacyList.body.transactions[0].created_at).toBe(
+      '2024-01-15T10:30:00.000Z',
+    )
+
+    const legacyDetail = await request(app.server)
+      .get(`/transactions/${legacyTsTxId}`)
+      .set('Cookie', session.cookieHeader)
+      .expect(200)
+    expect(legacyDetail.body.transaction.created_at).toBe(
+      '2024-01-15T10:30:00.000Z',
+    )
+
+    expect(() => toIsoUtcTimestamp('not-a-timestamp')).toThrow(
+      /not a valid timestamp/,
+    )
   })
 
   it('sums 0.10 + 0.20 as exact 0.3 using integer cents without floating-point drift', async () => {
@@ -922,12 +1067,19 @@ describe('Server-verified anonymous sessions and isolation', () => {
     expect(listB.body.transactions).toHaveLength(1)
     expect(listB.body.transactions[0].title).toBe('Session B credit')
 
-    // Session B cannot read Session A's detail or see A's funds in summary.
+    const nonexistentId = randomUUID()
+
+    // Session B gets identical 404 responses for Session A's UUID and a nonexistent UUID.
     const crossDetail = await request(app.server)
       .get(`/transactions/${txIdA}`)
       .set('Cookie', cookiesB)
-      .expect(200)
-    expect(crossDetail.body.transaction).toBeUndefined()
+      .expect(404)
+    const missingDetail = await request(app.server)
+      .get(`/transactions/${nonexistentId}`)
+      .set('Cookie', cookiesB)
+      .expect(404)
+    expect(crossDetail.body).toEqual(NOT_FOUND_ERROR_BODY)
+    expect(crossDetail.body).toEqual(missingDetail.body)
 
     const summaryB = await request(app.server)
       .get('/transactions/summary')
@@ -935,11 +1087,17 @@ describe('Server-verified anonymous sessions and isolation', () => {
       .expect(200)
     expect(summaryB.body).toEqual({ summary: { amount: 120 } })
 
-    // Session B cannot delete Session A's transaction.
-    await request(app.server)
+    // Session B gets identical 404 on DELETE and cannot remove Session A's transaction.
+    const crossDelete = await request(app.server)
       .delete(`/transactions/${txIdA}`)
       .set('Cookie', cookiesB)
-      .expect(200)
+      .expect(404)
+    const missingDelete = await request(app.server)
+      .delete(`/transactions/${nonexistentId}`)
+      .set('Cookie', cookiesB)
+      .expect(404)
+    expect(crossDelete.body).toEqual(NOT_FOUND_ERROR_BODY)
+    expect(crossDelete.body).toEqual(missingDelete.body)
 
     const detailAAfterCrossDelete = await request(app.server)
       .get(`/transactions/${txIdA}`)

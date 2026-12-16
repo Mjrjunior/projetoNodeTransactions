@@ -129,6 +129,18 @@ export function parseTimestampMs(value: string | Date | number): number {
   return Date.parse(trimmed)
 }
 
+export function toIsoUtcTimestamp(value: string | Date | number): string {
+  const timestampMs = parseTimestampMs(value)
+
+  if (Number.isNaN(timestampMs)) {
+    throw new Error(
+      `Stored timestamp value "${String(value)}" is not a valid timestamp.`,
+    )
+  }
+
+  return new Date(timestampMs).toISOString()
+}
+
 export function isSessionExpired(
   expiresAt: string | Date | number,
   nowMs = Date.now(),
