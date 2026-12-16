@@ -35,7 +35,7 @@ import {
 } from '../db/migrations/20261216180000_replace-amount-with-amount-cents'
 import { down as migrateDownSessions } from '../db/migrations/20261216190000_create-sessions-and-backfill-legacy-sessions'
 
-const isSqlite = String(knex.client.config.client ?? '').startsWith('sqlite')
+const isSqlite = String(knex.client.config.client ?? '').includes('sqlite')
 const ISO_UTC_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 const NOT_FOUND_ERROR_BODY = { error: 'Transaction not found' }
 
