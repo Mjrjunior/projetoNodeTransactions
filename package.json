@@ -2,21 +2,27 @@
   "name": "projetonode",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
-  "engines": {"node": ">=18"},
+  "main": "build/server.js",
+  "engines": {
+    "node": "^24.0.0"
+  },
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "lint": "eslint src --ext .ts --fix",
-    "knex": "node --loader tsx ./node_modules/.bin/knex",
-    "test": "vitest",
-    "build": "tsup src --out-dir build"
+    "lint": "eslint src db test tsup.config.ts vitest.config.ts --ext .ts",
+    "lint:fix": "eslint src db test tsup.config.ts vitest.config.ts --ext .ts --fix",
+    "typecheck": "tsc --noEmit",
+    "knex": "node --import tsx ./node_modules/.bin/knex",
+    "test": "node test/run-tests.mjs",
+    "build": "tsup",
+    "migrate": "node build/migrate.js",
+    "start": "node build/server.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "devDependencies": {
     "@rocketseat/eslint-config": "^2.1.0",
-    "@types/node": "^20.5.9",
+    "@types/node": "^24.19.5",
     "@types/supertest": "^2.0.12",
     "@typescript-eslint/eslint-plugin": "^6.6.0",
     "@typescript-eslint/parser": "^6.6.0",
@@ -24,17 +30,18 @@
     "eslint-plugin-react": "^7.33.2",
     "supertest": "^6.3.3",
     "tsup": "^7.2.0",
-    "tsx": "^3.12.8",
+    "tsx": "^4.23.16",
     "typescript": "^5.2.2",
     "vitest": "^0.34.4"
   },
   "dependencies": {
-    "@fastify/cookie": "^9.0.4",
+    "@fastify/cookie": "^11.1.6",
+    "better-sqlite3": "^13.2.0",
     "dotenv": "^16.3.1",
-    "fastify": "^4.22.2",
-    "knex": "^2.5.1",
+    "fastify": "^5.12.10",
+    "knex": "^3.3.0",
+    "lossless-json": "^4.3.4",
     "pg": "^8.11.3",
-    "sqlite3": "^5.1.6",
-    "zod": "^3.22.2"
+    "zod": "^4.6.7"
   }
 }
