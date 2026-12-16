@@ -2,7 +2,7 @@
   "name": "projetonode",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "build/server.js",
   "engines": {
     "node": "^24.0.0"
   },
@@ -11,7 +11,9 @@
     "lint": "eslint src --ext .ts --fix",
     "knex": "node --import tsx ./node_modules/.bin/knex",
     "test": "vitest",
-    "build": "tsup src --out-dir build"
+    "build": "tsup",
+    "migrate": "node build/migrate.js",
+    "start": "node build/server.js"
   },
   "keywords": [],
   "author": "",
